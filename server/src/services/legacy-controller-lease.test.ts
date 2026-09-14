@@ -76,6 +76,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(saved.executionStage).toBe("dispatching");
     expect(await hasLiveLegacyController(db, saved)).toBe(true);
   });
+  it("lets the watcher renew before aborting when its deadline fires after host sleep", async () => {
+    const run = await seed();
+    const renewingDb = { update: () => ({ set: () => ({ where: () => ({ returning: async () => [{ id: run.id }] }) }) }) } as unknown as typeof db;
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const watch = watchLegacyControllerLease(renewingDb, { ...run, controllerLeaseExpiresAt: new Date(Date.now() - 1) }, controller);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.signal.aborted).toBe(false);
+    } finally { watch.stop(); vi.useRealTimers(); }
+  });
   it("an expired controller cannot renew after a reaper revokes its identity", async () => {
     const run = await seed();
     await expire(run.id);
@@ -130,7 +141,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await renewLegacyControllerLease(db, run)).toBe(false);
     expect(await revokeExpiredLegacyController(db, run)).toBe(false);
   });
-  it("rejects dispatch at the lease deadline even if the database query never settles", async () => {
+  it("rejects dispatch after the resume grace if the database query never settles", async () => {
     const run = await seed();
     const hungDb = fakeRenewalDb(() => new Promise(() => {}));
     vi.useFakeTimers();
@@ -138,7 +149,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const watch = watchLegacyControllerLease(hungDb, { ...run, controllerLeaseExpiresAt: new Date(Date.now() + 100) }, controller);
     try {
       const checked = expect(watch.assertOwned("dispatching")).rejects.toThrow("lease lost");
-      await vi.advanceTimersByTimeAsync(101);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS + 101);
       await checked;
       expect(controller.signal.aborted).toBe(true);
       expect(controller.signal.reason.leaseLossCause).toBe("renewal_deadline");
@@ -223,7 +234,7 @@ describe("legacy controller lease loss attribution", () => {
   const watchedRun = (leaseMs: number) => ({ id: randomUUID(), companyId: randomUUID(), runtimeMode: "legacy",
     controllerBootId: legacyControllerBootId, controllerLeaseExpiresAt: new Date(Date.now() + leaseMs) }) as WatchArgs[1];
 
-  it("records a renewal still in flight when a stalled query reaches the deadline", async () => {
+  it("records a renewal still in flight when a stalled query outlasts the deadline and its grace", async () => {
     let calls = 0;
     const stallingDb = fakeRenewalDb(() => {
       calls += 1;
@@ -235,10 +246,13 @@ describe("legacy controller lease loss attribution", () => {
     try {
       await vi.advanceTimersByTimeAsync(2 * LEGACY_CONTROLLER_RENEW_MS);
       expect(controller.signal.aborted).toBe(false);
+      // The first deadline finds the renewal in flight and grants one grace.
       await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS + 1);
+      expect(controller.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS);
       expect(controller.signal.reason.leaseLossCause).toBe("renewal_deadline");
-      expect(controller.signal.reason.leaseLossTiming).toEqual({ sinceRenewalMs: LEGACY_CONTROLLER_LEASE_MS,
-        renewalPendingMs: LEGACY_CONTROLLER_LEASE_MS - LEGACY_CONTROLLER_RENEW_MS, deadlineLateMs: 0, renewalCount: 2 });
+      expect(controller.signal.reason.leaseLossTiming).toEqual({ sinceRenewalMs: 2 * LEGACY_CONTROLLER_LEASE_MS,
+        renewalPendingMs: 2 * LEGACY_CONTROLLER_LEASE_MS - LEGACY_CONTROLLER_RENEW_MS, deadlineLateMs: 0, renewalCount: 2 });
     } finally { watch.stop(); vi.useRealTimers(); }
   });
 
@@ -261,23 +275,58 @@ describe("legacy controller lease loss attribution", () => {
       // The retry wrote a fresh 60s lease; the first attempt's start must not shorten it.
       await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS - 1);
       expect(controller.signal.aborted).toBe(false);
+      // The next renewal hangs, so the deadline grants one grace period before it aborts.
       await vi.advanceTimersByTimeAsync(2);
+      expect(controller.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS);
       expect(controller.signal.reason.leaseLossCause).toBe("renewal_deadline");
-      expect(controller.signal.reason.leaseLossTiming).toMatchObject({ sinceRenewalMs: LEGACY_CONTROLLER_LEASE_MS, renewalCount: 1 });
+      expect(controller.signal.reason.leaseLossTiming).toMatchObject({ sinceRenewalMs: 2 * LEGACY_CONTROLLER_LEASE_MS, renewalCount: 1 });
     } finally { watch.stop(); vi.useRealTimers(); }
   });
 
-  it("records how late the deadline ran when the event loop was blocked", async () => {
+  it("records how late the first deadline ran when the host slept, after the grace runs out", async () => {
     const idleDb = fakeRenewalDb(() => new Promise(() => {}));
+    vi.useFakeTimers();
     const controller = new AbortController();
     const watch = watchLegacyControllerLease(idleDb, watchedRun(10), controller);
     try {
-      const blockedUntil = Date.now() + 80;
-      while (Date.now() < blockedUntil) { /* hold the event loop past the deadline */ }
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      // Wall clock moves while timers stand still, as across a suspend.
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(controller.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS);
       expect(controller.signal.reason.leaseLossCause).toBe("renewal_deadline");
-      expect(controller.signal.reason.leaseLossTiming.deadlineLateMs).toBeGreaterThanOrEqual(60);
-      expect(controller.signal.reason.leaseLossTiming.renewalPendingMs).toBeNull();
-    } finally { watch.stop(); }
+      expect(controller.signal.reason.leaseLossTiming.deadlineLateMs).toBeGreaterThanOrEqual(5 * 60_000);
+      expect(controller.signal.reason.leaseLossTiming.renewalPendingMs).toBe(LEGACY_CONTROLLER_LEASE_MS);
+    } finally { watch.stop(); vi.useRealTimers(); }
+  });
+
+  it("keeps a run going across a suspend longer than the lease and renews it", async () => {
+    const run = await seed();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const controller = new AbortController();
+    const watch = watchLegacyControllerLease(db, run, controller);
+    try {
+      // The database's clock passes the lease while this process's timers are paused.
+      await expire(run.id);
+      expect(await hasLiveLegacyController(db, run)).toBe(false);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS);
+      await vi.waitFor(async () => expect(await hasLiveLegacyController(db, run)).toBe(true));
+      expect(controller.signal.aborted).toBe(false);
+    } finally { watch.stop(); vi.useRealTimers(); }
+  });
+
+  it("aborts a run whose controller was revoked while the host slept", async () => {
+    const run = await seed();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const controller = new AbortController();
+    const watch = watchLegacyControllerLease(db, run, controller);
+    try {
+      await expire(run.id);
+      expect(await revokeExpiredLegacyController(db, run)).toBe(true);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS);
+      await vi.waitFor(() => expect(controller.signal.aborted).toBe(true));
+      expect(controller.signal.reason.leaseLossCause).toBe("renewal_rejected");
+    } finally { watch.stop(); vi.useRealTimers(); }
   });
 });
