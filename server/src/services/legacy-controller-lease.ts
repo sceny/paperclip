@@ -113,6 +113,10 @@ export function watchLegacyControllerLease(db: Db, run: Run, controller: AbortCo
   let renewalCount = 0;
   const renewalsInFlight = new Set<{ startedAt: number }>();
   let deadlineDueAt = 0;
+  let deadlineGrace = false;
+  // A suspend shows as the first deadline running late; the grace that follows
+  // would otherwise hide that lateness from the final loss record.
+  let graceLateMs = 0;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const lost = (cause: LegacyControllerLeaseLossCause) => {
     if (stopped || controller.signal.aborted) return;
@@ -121,18 +125,16 @@ export function watchLegacyControllerLease(db: Db, run: Run, controller: AbortCo
     controller.abort(new LegacyControllerLeaseLostError(cause, {
       sinceRenewalMs: now - lastRenewedAt,
       renewalPendingMs: renewalsInFlight.size > 0 ? now - oldestRenewal : null,
-      deadlineLateMs: cause === "renewal_deadline" ? Math.max(0, now - deadlineDueAt) : null,
+      deadlineLateMs: cause === "renewal_deadline" ? Math.max(0, now - deadlineDueAt, graceLateMs) : null,
       renewalCount,
     }));
   };
-  const deadlinePassed = () => lost("renewal_deadline");
   const armDeadline = (delayMs: number) => {
     clearTimeout(deadline);
-    deadlineDueAt = Date.now() + delayMs;
-    deadline = setTimeout(deadlinePassed, delayMs);
+    deadlineDueAt = Date.now() + Math.max(0, delayMs);
+    deadline = setTimeout(onDeadline, Math.max(0, delayMs));
     deadline.unref();
   };
-  armDeadline(Math.max(0, (run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now()));
   const assertOwned = async (stage?: "dispatching") => {
     if (stopped) return;
     controller.signal.throwIfAborted();
@@ -160,9 +162,33 @@ export function watchLegacyControllerLease(db: Db, run: Run, controller: AbortCo
     if (!stopped) {
       lastRenewedAt = Date.now();
       renewalCount += 1;
-      armDeadline(Math.max(0, LEGACY_CONTROLLER_LEASE_MS - (Date.now() - startedAt)));
+      deadlineGrace = false;
+      graceLateMs = 0;
+      armDeadline(LEGACY_CONTROLLER_LEASE_MS - (Date.now() - startedAt));
     }
   };
+  function onDeadline() {
+    if (stopped) return;
+    if (!deadlineGrace) graceLateMs = Math.max(0, Date.now() - deadlineDueAt);
+    if (pending) {
+      if (deadlineGrace) {
+        lost("renewal_deadline");
+        return;
+      }
+      // The event loop may have resumed after the database lease expired while
+      // an overdue renewal was already started by the interval callback.
+      deadlineGrace = true;
+      armDeadline(LEGACY_CONTROLLER_LEASE_MS);
+      return;
+    }
+    // A deadline can also be the first callback after host suspension. Let the
+    // same boot id prove ownership once before aborting the adapter.
+    deadlineGrace = true;
+    armDeadline(LEGACY_CONTROLLER_LEASE_MS);
+    pending = true;
+    void assertOwned().catch(() => lost("renewal_error")).finally(() => { pending = false; });
+  }
+  armDeadline((run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now());
   const timer = setInterval(() => {
     if (pending || stopped) return;
     pending = true;
