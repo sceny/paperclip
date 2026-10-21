@@ -476,6 +476,30 @@ async function bundledClaudeCodeVersionFailure(
   };
 }
 
+// The bridge ends an expired-sign-in turn with only this text and no typed
+// access failure, so the shared engine reports a plain `acpx_turn_failed`.
+// Match the whole message: a looser auth-word test gives false sign-in prompts.
+const CLAUDE_ACP_AUTH_REQUIRED_TURN_MESSAGE = /^\s*authentication required\.?\s*$/i;
+
+/**
+ * Promote a failed turn whose terminal message is exactly the bridge's
+ * "Authentication required" text to the generic auth code, so the Claude
+ * mapping and the reconnect path treat it as an expired sign-in.
+ */
+export function promoteClaudeAcpTerminalAuthFailure(
+  result: AdapterExecutionResult,
+): AdapterExecutionResult {
+  if (result.errorCode !== "acpx_turn_failed") return result;
+  if (!CLAUDE_ACP_AUTH_REQUIRED_TURN_MESSAGE.test(result.errorMessage ?? "")) return result;
+  const stopReason = result.resultJson?.stopReason;
+  if (typeof stopReason === "string" && !CLAUDE_ACP_AUTH_REQUIRED_TURN_MESSAGE.test(stopReason)) return result;
+  return {
+    ...result,
+    errorCode: ACPX_AUTH_REQUIRED_ERROR_CODE,
+    errorMeta: { ...result.errorMeta, category: "auth" },
+  };
+}
+
 export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}): ClaudeAcpExecutor {
   let executor: ClaudeAcpExecutor | null = null;
   return async (ctx) => {
@@ -493,7 +517,7 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
     const versionFailure = await bundledClaudeCodeVersionFailure(ctx, config, target);
     if (versionFailure) return versionFailure;
     const result = await currentExecutor({ ...ctx, config });
-    return mapClaudeAcpAuthErrorCode(result);
+    return mapClaudeAcpAuthErrorCode(promoteClaudeAcpTerminalAuthFailure(result));
   };
 }
 
