@@ -11,6 +11,7 @@ import { agentService } from "./agents.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logActivity } from "./activity-log.js";
+import { logger } from "../middleware/logger.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { aiConnectionBindingSchema, aiConnectionCatalogSlug, aiConnectionRouterBindingSchema, aiConnectionSourceSlug } from "@paperclipai/shared";
 import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
@@ -1544,7 +1545,9 @@ export function connectionIntentService(db: Db) {
       try {
         await complete(id, connectionId, userId, options);
         resolved.push(id);
-      } catch { /* leave the card pending */ }
+      } catch (err) {
+        logger.warn({ err, companyId, interactionId: id, connectionId }, "AI connection reconnected; sign-in card left pending");
+      }
     }
     return resolved;
   }
