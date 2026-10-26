@@ -3,7 +3,7 @@ import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavai
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
-import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
+import { AGENT_DIRECTORY_BUSY_RETRY_REASON, AI_CREDENTIAL_RENEWED_RETRY_REASON, CONTROLLER_LEASE_LOST_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
 /**
  * A preparation that a restart interrupted before any provider work started
@@ -34,6 +34,7 @@ const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   INTERRUPTED_PREPARATION_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SERVER_RESTART_RETRY_REASON,
   ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, NATIVE_RESUME_REFUSED_CONTINUATION_CODE,
+  CONTROLLER_LEASE_LOST_RETRY_REASON, AI_CREDENTIAL_RENEWED_RETRY_REASON,
 ]);
 
 type RetryRun = {
@@ -89,7 +90,7 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
 
 function historicalFailureCount(run: RetryRun): number {
   if (run.scheduledRetryReason === "max_turns_continuation" || run.scheduledRetryReason === "issue_disposition_repair") return 0;
-  if (run.scheduledRetryReason === "ai_connection_busy" || run.scheduledRetryReason === "ai_connection_pool_wait") {
+  if (run.scheduledRetryReason === "ai_connection_busy" || run.scheduledRetryReason === "ai_connection_pool_wait" || run.scheduledRetryReason === "controller_lease_lost" || run.scheduledRetryReason === "ai_credential_renewed") {
     const saved = count(run.contextSnapshot?.failureRetriesBeforeAiConnectionWait);
     if (saved !== null) return saved;
   }
