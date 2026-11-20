@@ -40,9 +40,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
   });
 
-  it("does not block a wake behind a legacy run cancelled while still preparing", async () => {
+  it("keeps blocking behind a legacy run cancelled while still preparing", async () => {
     const { companyId, issueId } = await seedHold({ errorCode: "issue_reassigned", executionStage: "preparing" });
-    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
   });
 
   it("keeps blocking behind a resolved hold over a run that dispatched", async () => {
