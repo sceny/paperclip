@@ -116,11 +116,13 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
   return state?.pending === true;
 }
 
-/** A resolved hold over a legacy run that was cancelled before the adapter was
- * called has no unknown provider outcome to protect: the final dispatch check
- * suppressed it, or it never left preparation, and it has no process identity.
- * Holds written before that proof existed would otherwise swallow every later
- * wake. Workspace repair holds and holds over any other run keep blocking. */
+/** A resolved hold over a legacy disposition repair that the final dispatch
+ * check suppressed has no unknown provider outcome to protect: that check
+ * cancels the run before the adapter is called, and it has no process identity.
+ * Holds written before #17771's proof existed would otherwise swallow every
+ * later wake. A run cancelled while preparing is not covered: its stage alone
+ * does not prove no dispatch, and its saved input waits for an explicit user
+ * continuation. Workspace repair holds and holds over any other run keep blocking. */
 export function resolvedPreDispatchHoldPredicate() {
   return sql`(${issueRecoveryActions.status} = 'resolved'
     and ${issueRecoveryActions.evidence}->'workspaceRestoreFailure' is null
@@ -131,7 +133,7 @@ export function resolvedPreDispatchHoldPredicate() {
         and held_run.runtime_mode = 'legacy' and held_run.status = 'cancelled'
         and held_run.process_pid is null and held_run.process_group_id is null
         and coalesce(held_run.result_json->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
-        and (held_run.error_code = 'legacy_disposition_repair_suppressed' or held_run.execution_stage = 'preparing')))`;
+        and held_run.error_code = 'legacy_disposition_repair_suppressed'))`;
 }
 
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
