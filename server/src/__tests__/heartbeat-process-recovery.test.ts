@@ -2047,14 +2047,14 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
   it("retries a continuation whose controller lease is lost before dispatch instead of blocking the issue", async () => {
     const { agentId, runId, issueId } = await seedQueuedIssueRunFixture();
     const originalWatch = controllerLeases.watchLegacyControllerLease;
-    // Expire the claimed lease before workspace preparation renews it, so the
-    // real renewal is rejected and the watchdog stops setup before dispatch.
+    // Revoke the claimed lease before workspace preparation renews it (expired
+    // and its boot id replaced, as a reaper does), so the real renewal is rejected and the watchdog stops setup before dispatch.
     const watcher = vi.spyOn(controllerLeases, "watchLegacyControllerLease").mockImplementation((...args) => {
       const lease = originalWatch(...args);
       if (args[1].id !== runId) return lease;
       return { ...lease, async assertOwned(stage?: "dispatching") {
         if (stage === undefined) {
-          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000) })
+          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000), controllerBootId: randomUUID() })
             .where(eq(heartbeatRuns.id, runId));
         }
         return lease.assertOwned(stage);
@@ -2141,7 +2141,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       if (args[1].id !== runId) return lease;
       return { ...lease, async assertOwned(stage?: "dispatching") {
         if (stage === undefined) {
-          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000) })
+          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000), controllerBootId: randomUUID() })
             .where(eq(heartbeatRuns.id, runId));
         }
         return lease.assertOwned(stage);
