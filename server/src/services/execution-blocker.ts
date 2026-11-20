@@ -116,6 +116,24 @@ export async function hasPendingRunCleanup(db: Db, companyId: string, runId: str
   return state?.pending === true;
 }
 
+/** A resolved hold over a legacy run that was cancelled before the adapter was
+ * called has no unknown provider outcome to protect: the final dispatch check
+ * suppressed it, or it never left preparation, and it has no process identity.
+ * Holds written before that proof existed would otherwise swallow every later
+ * wake. Workspace repair holds and holds over any other run keep blocking. */
+export function resolvedPreDispatchHoldPredicate() {
+  return sql`(${issueRecoveryActions.status} = 'resolved'
+    and ${issueRecoveryActions.evidence}->'workspaceRestoreFailure' is null
+    and ${issueRecoveryActions.evidence}->'workspaceRestoreRecovery' is null
+    and exists (select 1 from ${heartbeatRuns} held_run
+      where held_run.company_id = ${issueRecoveryActions.companyId}
+        and held_run.id::text = coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')
+        and held_run.runtime_mode = 'legacy' and held_run.status = 'cancelled'
+        and held_run.process_pid is null and held_run.process_group_id is null
+        and coalesce(held_run.result_json->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
+        and (held_run.error_code = 'legacy_disposition_repair_suppressed' or held_run.execution_stage = 'preparing')))`;
+}
+
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */
 export function executionBlockerPredicate() {
   return and(
@@ -143,7 +161,8 @@ export function executionBlockerPredicate() {
         and coalesce(${issueRecoveryActions.evidence}->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
         and coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') <> ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
     ))`,
-    or(unreconciledNativeExportPredicate(), effectiveReconciliationHoldPredicate()),
+    or(unreconciledNativeExportPredicate(),
+      and(effectiveReconciliationHoldPredicate(), not(resolvedPreDispatchHoldPredicate()))),
   );
 }
 
