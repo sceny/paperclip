@@ -15639,6 +15639,64 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(await hasCommittedNativeBoardResponseWait(db, fixture)).toBe(true);
   });
 
+  describe("a run the reassignment route stops before dispatch", () => {
+    // The route stops the old assignee's run, recovery settles its hold, and
+    // only then does the route save the new assignee.
+    async function reassignPreparingRun(evidence: { processPid?: number; logBytes?: number } = {}) {
+      const fixture = await seedRunFixture({ runtimeMode: "legacy", adapterType: "claude_local", agentStatus: "idle" });
+      const { companyId, issueId, runId } = fixture;
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+      await db.update(heartbeatRuns).set({ executionStage: "preparing" }).where(eq(heartbeatRuns.id, runId));
+      const heartbeat = heartbeatService(db);
+      const cancelled = await heartbeat.cancelRun(runId, "Cancelled before issue reassignment", {
+        errorCode: "issue_reassigned",
+        resultJson: { reassignmentStopConfirmed: true, issueMutationStopId: randomUUID() },
+        eventMessage: "run cancelled before issue reassignment",
+        eventPayload: { issueId },
+      });
+      expect(cancelled).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+      // A process or a log written before the stop is evidence of dispatch.
+      if (evidence.processPid !== undefined || evidence.logBytes !== undefined) {
+        await db.update(heartbeatRuns).set(evidence).where(eq(heartbeatRuns.id, runId));
+      }
+      const { settleUnrecoverableExecutions } = await import("../services/execution-recovery-resolution.js");
+      await settleUnrecoverableExecutions(db);
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(hold).toMatchObject({ status: "resolved", evidence: { runId, automaticRecovery: { replay: "blocked" } } });
+      const newAgentId = randomUUID();
+      await db.insert(agents).values({ id: newAgentId, companyId, name: "NewOwner", role: "engineer", status: "idle",
+        adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+      await db.update(issues).set({ assigneeAgentId: newAgentId }).where(eq(issues.id, issueId));
+      const queuedId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: queuedId, companyId, agentId: newAgentId,
+        status: "queued", contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+      const { createPostgresRunDispatchAdapter } = await import("../modules/run-dispatch/adapters/postgres.js");
+      const admission = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: queuedId,
+        expectedStatus: "queued", now: new Date() });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      return { ...fixture, admission, issue: issue!, blocker: await getExecutionBlocker(db, companyId, issueId) };
+    }
+
+    it("leaves the task wakeable by its new assignee when the run had no process and no log", async () => {
+      const { admission, issue, blocker } = await reassignPreparingRun();
+      expect(blocker).toBeNull();
+      expect(admission).not.toMatchObject({ errorCode: "execution_reconciliation_required" });
+      expect(issue.status).not.toBe("blocked");
+    });
+
+    it("keeps the hold when the run had a process", async () => {
+      const { admission, blocker } = await reassignPreparingRun({ processPid: 4242 });
+      expect(blocker).toMatchObject({ cause: "legacy_execution_requires_reconciliation" });
+      expect(admission).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    });
+
+    it("keeps the hold when the run wrote a log but has no process", async () => {
+      const { admission, blocker } = await reassignPreparingRun({ logBytes: 512 });
+      expect(blocker).toMatchObject({ cause: "legacy_execution_requires_reconciliation" });
+      expect(admission).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    });
+  });
+
   describe("paused maintenance over committed native passive waits", () => {
     async function seedPassive(kind: "board" | "chat") {
       const fixture = await seedNativePassiveBoardResponse();

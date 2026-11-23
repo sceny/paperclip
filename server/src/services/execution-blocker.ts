@@ -15,7 +15,11 @@ import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-s
  * Holds written before #17771's proof existed would otherwise swallow every
  * later wake. A run cancelled while preparing is not covered: its stage alone
  * does not prove no dispatch, and its saved input waits for an explicit user
- * continuation. Workspace repair holds and holds over any other run keep blocking. */
+ * continuation. The one exception is a run the reassignment route cancelled
+ * with no process, no process group and no log, on a task now assigned to
+ * another agent: its saved input belonged to the old assignee, and the hold
+ * would swallow the new assignee's own wake. Workspace repair holds and holds
+ * over any other run keep blocking. */
 export function resolvedPreDispatchHoldPredicate() {
   return sql`(${issueRecoveryActions.status} = 'resolved'
     and ${issueRecoveryActions.evidence}->'workspaceRestoreFailure' is null
@@ -26,7 +30,12 @@ export function resolvedPreDispatchHoldPredicate() {
         and held_run.runtime_mode = 'legacy' and held_run.status = 'cancelled'
         and held_run.process_pid is null and held_run.process_group_id is null
         and coalesce(held_run.result_json->>'workspaceRestoreFailure', '') <> 'restore_unsafe_archive'
-        and held_run.error_code = 'legacy_disposition_repair_suppressed'))`;
+        and (held_run.error_code = 'legacy_disposition_repair_suppressed'
+          or (held_run.error_code = 'issue_reassigned' and coalesce(held_run.log_bytes, 0) = 0
+            and exists (select 1 from ${issues} moved
+              where moved.company_id = ${issueRecoveryActions.companyId}
+                and moved.id = ${issueRecoveryActions.sourceIssueId}
+                and moved.assignee_agent_id is distinct from held_run.agent_id)))))`;
 }
 
 /** Resolved recovery bookkeeping can still carry an effective no-replay hold. */

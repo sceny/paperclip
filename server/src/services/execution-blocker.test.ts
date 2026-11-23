@@ -16,11 +16,13 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 30000);
   afterAll(async () => { await database?.cleanup(); });
 
-  async function seedHold(run: RunPatch, hold: { status?: string; evidence?: Record<string, unknown> } = {}) {
-    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+  async function seedHold(run: RunPatch, hold: { status?: string; evidence?: Record<string, unknown>; reassigned?: boolean } = {}) {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), newOwnerId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Hold test", issuePrefix: `H${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Agent", role: "general", adapterType: "claude_local", status: "idle" });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Held", status: "todo", assigneeAgentId: agentId });
+    await db.insert(agents).values({ id: newOwnerId, companyId, name: "New owner", role: "general", adapterType: "claude_local", status: "idle" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Held", status: "todo",
+      assigneeAgentId: hold.reassigned ? newOwnerId : agentId });
     const [held] = await db.insert(heartbeatRuns).values({
       companyId, agentId, runtimeMode: "legacy", status: "cancelled", contextSnapshot: { issueId }, ...run,
     }).returning();
@@ -60,6 +62,36 @@ const support = await getEmbeddedPostgresTestSupport();
   it("keeps blocking while the hold is still active", async () => {
     const { companyId, issueId } = await seedHold(
       { errorCode: "legacy_disposition_repair_suppressed", executionStage: "settled" }, { status: "active" });
+    expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
+  });
+
+  it("does not block the new assignee behind a reassigned run that never started", async () => {
+    const { companyId, issueId } = await seedHold({ errorCode: "issue_reassigned", executionStage: "preparing" },
+      { reassigned: true });
+    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+  });
+
+  it("keeps blocking behind a reassigned run that had a process", async () => {
+    const { companyId, issueId } = await seedHold({ errorCode: "issue_reassigned", executionStage: "preparing", processPid: 4242 },
+      { reassigned: true });
+    expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
+  });
+
+  it("keeps blocking behind a reassigned run that had a process group", async () => {
+    const { companyId, issueId } = await seedHold({ errorCode: "issue_reassigned", executionStage: "preparing", processGroupId: 4242 },
+      { reassigned: true });
+    expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
+  });
+
+  it("keeps blocking behind a reassigned run that wrote a log", async () => {
+    const { companyId, issueId } = await seedHold({ errorCode: "issue_reassigned", executionStage: "preparing", logBytes: 512 },
+      { reassigned: true });
+    expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
+  });
+
+  it("keeps blocking a reassigned run's hold while it is still active", async () => {
+    const { companyId, issueId } = await seedHold({ errorCode: "issue_reassigned", executionStage: "preparing" },
+      { reassigned: true, status: "active" });
     expect(await getExecutionBlocker(db, companyId, issueId)).not.toBeNull();
   });
 
