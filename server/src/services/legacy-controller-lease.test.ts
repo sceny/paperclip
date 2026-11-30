@@ -78,7 +78,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("lets the watcher renew before aborting when its deadline fires after host sleep", async () => {
     const run = await seed();
-    const renewingDb = { update: () => ({ set: () => ({ where: () => ({ returning: async () => [{ id: run.id }] }) }) }) } as unknown as typeof db;
+    const renewingDb = fakeRenewalDb(async () => [{ id: run.id }]);
     vi.useFakeTimers();
     const controller = new AbortController();
     const watch = watchLegacyControllerLease(renewingDb, { ...run, controllerLeaseExpiresAt: new Date(Date.now() - 1) }, controller);
