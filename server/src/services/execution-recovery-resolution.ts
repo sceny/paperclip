@@ -500,7 +500,21 @@ export async function settleUnrecoverableExecutions(
             !coordinator.failureDetail?.replacementDenied)
         )
           return;
+        // The reassignment route stops the old assignee's run before it saves the
+        // new assignee. A run it stopped with no process and no log hands the task
+        // on, so it must not project the task blocked under its new owner. The hold
+        // still records replay as blocked and keeps blocking (execution-blocker)
+        // unless the task really moved to another agent.
+        const reassignedBeforeDispatch =
+          run.runtimeMode === "legacy" &&
+          run.status === "cancelled" &&
+          run.errorCode === "issue_reassigned" &&
+          run.resultJson?.reassignmentStopConfirmed === true &&
+          run.processPid === null &&
+          run.processGroupId === null &&
+          (run.logBytes ?? 0) === 0;
         const current =
+          !reassignedBeforeDispatch &&
           !isSupersededConversationRun(task, run) &&
           action.returnOwnerAgentId !== null &&
           task.assigneeAgentId === action.returnOwnerAgentId &&
