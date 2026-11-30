@@ -39,3 +39,13 @@ branches:
     parent: PAP-85
     pr:
     dependsOn: [fix/ai-reconnect-missing-credential]
+  # Beta port: the lease and recovery fixes live ran on top of the previous prod (c3f3820 + 8 commits, live 1abdce9),
+  # picked onto beta-port/fix/claude-login-refresh, which already carries the 4 upstream lease commits they build on.
+  # Two conflicts resolved: the lease deadline is measured from the retry that renewed it (claude-login-refresh) and
+  # gets one grace before it aborts (renew-before-abort); its retry test now expects the grace.
+  # Drop the port when `base` moves past these commits.
+  - branch: beta-port/fix/legacy-lease-recovery
+    kind: fork-patch
+    parent: PAP-85
+    pr:
+    dependsOn: [beta-port/fix/claude-login-refresh]
