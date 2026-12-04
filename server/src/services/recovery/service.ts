@@ -539,25 +539,35 @@ const CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS = 60_000;
 const CONTROLLER_LEASE_LOST_MAX_BACKOFF_MS = 10 * 60_000;
 export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = 60 * 60 * 1000;
 
+// "You've hit your limit", "... your session limit", and the org wording
+// "... your org's monthly spend limit": up to four words before "limit".
 const PROVIDER_QUOTA_ERROR_RE =
-  /(?:you(?:'|’)ve hit your (?:\w+ )?limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
+  /(?:you(?:'|’)ve hit your (?:[\w'’-]+ ){0,4}limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
 const CONFIGURATION_INCOMPLETE_ERROR_RE =
   /(?:model_not_found|model [^\n]{0,120} not found|missing (?:api )?(?:key|credentials?)|credentials? (?:are |is )?missing|no (?:api )?(?:key|credentials?) (?:was |were )?(?:found|configured|provided)|api key (?:is )?(?:not set|unavailable))/i;
+const PROVIDER_QUOTA_RESET_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
 export type AdapterFailureRecoveryClassification =
   | { kind: "provider_quota"; retryAt: Date; parsedResetTime: boolean }
   | { kind: "configuration_incomplete" }
   | null;
 
+// Reads "resets 4:30pm (America/Chicago)", "Try again at 21:30 (UTC)" and the
+// dated form of weekly and monthly limits, "resets Dec 4, 3am (America/Vancouver)".
 function parseProviderQuotaClockReset(error: string, now: Date) {
   const match = error.match(
-    /(?:try again at|resets?(?:\s+at)?)\s+(\d{1,2})(?::(\d{2}))?\s*(?:([ap])\.?\s*m\.?)?(?:\s*\(([^)]+)\)|\s+([A-Z]{2,5}))?/i,
+    /(?:try again at|resets?(?:\s+at)?)\s+(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(?:([ap])\.?\s*m\.?)?(?:\s*\(([^)]+)\)|\s+([A-Z]{2,5}))?/i,
   );
   if (!match) return null;
 
-  const hourValue = Number.parseInt(match[1] ?? "", 10);
-  const minute = Number.parseInt(match[2] ?? "0", 10);
-  const meridiem = (match[3] ?? "").toLowerCase();
+  const monthIndex = match[1]
+    ? PROVIDER_QUOTA_RESET_MONTHS.indexOf(match[1].toLowerCase())
+    : -1;
+  const dayOfMonth = match[2] ? Number.parseInt(match[2], 10) : null;
+  if (dayOfMonth !== null && (dayOfMonth < 1 || dayOfMonth > 31)) return null;
+  const hourValue = Number.parseInt(match[3] ?? "", 10);
+  const minute = Number.parseInt(match[4] ?? "0", 10);
+  const meridiem = (match[5] ?? "").toLowerCase();
   if (!Number.isInteger(hourValue)) return null;
   if (
     meridiem ? hourValue < 1 || hourValue > 12 : hourValue < 0 || hourValue > 23
@@ -567,41 +577,25 @@ function parseProviderQuotaClockReset(error: string, now: Date) {
 
   let hour = meridiem ? hourValue % 12 : hourValue;
   if (meridiem === "p") hour += 12;
-  const timeZone = (match[4] ?? match[5])?.trim();
-  if (!timeZone) {
-    const retryAt = new Date(now);
-    retryAt.setUTCHours(hour, minute, 0, 0);
-    if (retryAt.getTime() <= now.getTime())
-      retryAt.setUTCDate(retryAt.getUTCDate() + 1);
-    return retryAt;
-  }
+  // A reset clock without a time zone is read as UTC.
+  const timeZone = (match[6] ?? match[7])?.trim() || "UTC";
 
   try {
+    const format = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
     const wallClock = (date: Date) =>
       Object.fromEntries(
-        new Intl.DateTimeFormat("en-US", {
-          timeZone,
-          hourCycle: "h23",
-          year: "numeric",
-          month: "2-digit",
-          day: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        })
-          .formatToParts(date)
-          .map((part) => [part.type, part.value]),
+        format.formatToParts(date).map((part) => [part.type, part.value]),
       );
-    const nowParts = wallClock(now);
-    const buildRetryAt = (dayOffset: number) => {
-      const targetDay = new Date(
-        Date.UTC(
-          Number(nowParts.year),
-          Number(nowParts.month) - 1,
-          Number(nowParts.day) + dayOffset,
-          hour,
-          minute,
-        ),
-      );
+    const buildRetryAt = (year: number, month: number, day: number) => {
+      const targetDay = new Date(Date.UTC(year, month, day, hour, minute));
       let candidate = targetDay;
       const targetMs = targetDay.getTime();
       for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -619,8 +613,21 @@ function parseProviderQuotaClockReset(error: string, now: Date) {
       }
       return candidate;
     };
-    const sameDay = buildRetryAt(0);
-    return sameDay.getTime() > now.getTime() ? sameDay : buildRetryAt(1);
+    const nowParts = wallClock(now);
+    const year = Number(nowParts.year);
+    if (monthIndex >= 0 && dayOfMonth !== null) {
+      // The message names no year: take the one that puts the reset nearest
+      // now. A reset already past leaves the default backoff to decide.
+      const distance = (date: Date) => Math.abs(date.getTime() - now.getTime());
+      const nearest = [year - 1, year, year + 1]
+        .map((candidateYear) => buildRetryAt(candidateYear, monthIndex, dayOfMonth))
+        .reduce((best, candidate) => (distance(candidate) < distance(best) ? candidate : best));
+      return nearest.getTime() > now.getTime() ? nearest : null;
+    }
+    const month = Number(nowParts.month) - 1;
+    const day = Number(nowParts.day);
+    const sameDay = buildRetryAt(year, month, day);
+    return sameDay.getTime() > now.getTime() ? sameDay : buildRetryAt(year, month, day + 1);
   } catch {
     return null;
   }
