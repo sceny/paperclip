@@ -49,3 +49,11 @@ branches:
     parent: PAP-85
     pr:
     dependsOn: [beta-port/fix/claude-login-refresh]
+  # The Claude org spend-limit wording ("You've hit your org's monthly spend limit · ... resets Dec 4, 3am (TZ)")
+  # classified as provider quota, with its dated reset parsed. On top of beta-port/fix/legacy-lease-recovery so the
+  # recovery tests it extends merge cleanly. Upstream has the same patterns: drop it when upstream fixes them.
+  - branch: beta-port/fix/claude-org-spend-limit-quota
+    kind: fork-patch
+    parent: SCE-2933
+    pr:
+    dependsOn: [beta-port/fix/legacy-lease-recovery]
