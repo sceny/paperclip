@@ -123,6 +123,38 @@ it.each([
   expect(transcript.some((entry) => entry.kind === "assistant")).toBe(false);
 });
 
+const orgSpendLimit =
+  "You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage · your weekly limit resets Dec 4, 3am (America/Vancouver)";
+
+// The reset is asserted as Vancouver's wall clock: its UTC offset in December
+// depends on the tz database.
+const vancouverClock = (iso: string | null | undefined) =>
+  iso ? new Date(iso).toLocaleString("en-US", { timeZone: "America/Vancouver", hourCycle: "h23" }) : iso;
+
+it("waits for the dated reset of the org spend limit", async () => {
+  const { result } = await executeFailure(orgSpendLimit);
+  expect(result).toMatchObject({ exitCode: 1, errorCode: "provider_quota", errorFamily: "provider_quota" });
+  expect(vancouverClock(result.retryNotBefore)).toBe("12/4/2026, 03:00:00");
+  expect(result.resultJson?.providerQuotaRetryNotBefore).toBe(result.retryNotBefore);
+});
+
+it.each([
+  ["on the morning of the reset", "2026-12-04T08:00:00.000Z", "12/4/2026, 03:00:00"],
+  ["a year later", "2027-11-28T08:00:00.000Z", "12/4/2027, 03:00:00"],
+  ["after the reset has passed", "2026-12-04T12:00:00.000Z", undefined],
+])("reads the org spend limit's dated reset %s", (_label, at, clock) => {
+  const classification = classifyClaudeTerminalSessionFailure({ category: "limit", title: orgSpendLimit }, new Date(at));
+  expect(classification).toMatchObject({ errorCode: "provider_quota", errorFamily: "provider_quota" });
+  expect(vancouverClock(classification?.retryNotBefore)).toBe(clock);
+});
+
+it("reads a dated reset across the new year", () => {
+  expect(classifyClaudeTerminalSessionFailure({
+    category: "limit",
+    title: "You've hit your weekly limit · resets Jan 2, 3:15pm (UTC)",
+  }, new Date("2026-12-31T20:00:00.000Z"))).toMatchObject({ retryNotBefore: "2027-01-02T15:15:00.000Z" });
+});
+
 it("classifies quota without a reset time for the existing recovery backoff", async () => {
   const { result } = await executeFailure("You've hit your weekly limit");
   expect(result).toMatchObject({ errorCode: "provider_quota", errorFamily: "provider_quota" });
