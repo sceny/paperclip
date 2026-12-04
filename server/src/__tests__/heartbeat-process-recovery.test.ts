@@ -18,7 +18,7 @@ import * as runEvents from "../services/heartbeat-run-events.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createHash, randomUUID } from "node:crypto";
-import { recordLegacyWorkspaceRestoreFailure, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
+import { LEGACY_DISPOSITION_SUPPRESSION_KEY, isSuppressedLegacyDispositionDispatch, recordLegacyWorkspaceRestoreFailure, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { issueService } from "../services/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "../services/adapter-execution-control.js";
@@ -2063,14 +2063,14 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
   it("retries a continuation whose controller lease is lost before dispatch instead of blocking the issue", async () => {
     const { agentId, runId, issueId } = await seedQueuedIssueRunFixture();
     const originalWatch = controllerLeases.watchLegacyControllerLease;
-    // Expire the claimed lease before workspace preparation renews it, so the
-    // real renewal is rejected and the watchdog stops setup before dispatch.
+    // Revoke the claimed lease before workspace preparation renews it (expired
+    // and its boot id replaced, as a reaper does), so the real renewal is rejected and the watchdog stops setup before dispatch.
     const watcher = vi.spyOn(controllerLeases, "watchLegacyControllerLease").mockImplementation((...args) => {
       const lease = originalWatch(...args);
       if (args[1].id !== runId) return lease;
       return { ...lease, async assertOwned(stage?: "dispatching") {
         if (stage === undefined) {
-          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000) })
+          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000), controllerBootId: randomUUID() })
             .where(eq(heartbeatRuns.id, runId));
         }
         return lease.assertOwned(stage);
@@ -2157,7 +2157,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       if (args[1].id !== runId) return lease;
       return { ...lease, async assertOwned(stage?: "dispatching") {
         if (stage === undefined) {
-          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000) })
+          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000), controllerBootId: randomUUID() })
             .where(eq(heartbeatRuns.id, runId));
         }
         return lease.assertOwned(stage);
@@ -15173,6 +15173,92 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(followupRuns).toHaveLength(1);
   });
 
+  it.each([false, true])("fences intentional disposition suppression before provider dispatch (stale controller: %s)", async staleController => {
+    const f = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "succeeded", livenessState: "blocked" });
+    let gated = false;
+    const heartbeat = heartbeatService(db, {
+      beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
+        if (stage !== "dispatch" || gated) return;
+        gated = true;
+        await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+          kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Wait for the existing technical response" } });
+        if (staleController) await db.update(heartbeatRuns).set({ controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
+      },
+    });
+    const repair = await heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", requestedByActorId: "recovery",
+      payload: { issueId: f.issueId },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, retryOfRunId: f.runId,
+        dispositionRepairSourceRunId: f.runId, source: "issue.legacy_disposition_repair",
+        legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } },
+    });
+    expect(repair).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    expect(gated).toBe(true);
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, repair!.id));
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(mockExecutePaperclipNativeSession).not.toHaveBeenCalled();
+    if (staleController) {
+      expect(isSuppressedLegacyDispositionDispatch(settled!)).toBe(false);
+      expect(settled?.runnerProfileJson?.[LEGACY_DISPOSITION_SUPPRESSION_KEY]).toBeUndefined();
+      return;
+    }
+    expect(settled).toMatchObject({ status: "cancelled", errorCode: "legacy_disposition_repair_suppressed" });
+    expect(isSuppressedLegacyDispositionDispatch(settled!)).toBe(true);
+    expect(settled?.executionStatusDeliveryId).toBeTruthy();
+    const accounting = { scheduledRetryAttempt: settled?.scheduledRetryAttempt,
+      continuationAttempt: settled?.continuationAttempt, context: settled?.contextSnapshot };
+    for (let pass = 0; pass < 2; pass++) await heartbeat.reconcileStrandedAssignedIssues();
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, f.companyId))).toEqual([]);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+    expect(runs).toHaveLength(2);
+    const same = runs.find(row => row.id === repair!.id)!;
+    expect({ scheduledRetryAttempt: same.scheduledRetryAttempt, continuationAttempt: same.continuationAttempt,
+      context: same.contextSnapshot }).toEqual(accounting);
+    expect(await heartbeat.scheduleBoundedRetry(repair!.id)).toMatchObject({ outcome: "not_scheduled", errorCode: "legacy_disposition_repair_suppressed" });
+  });
+
+  it("settles a native run with an inherited legacy episode without stamping legacy dispatch proof", async () => {
+    await withTempPaperclipHome(async () => {
+      const f = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "succeeded", livenessState: "blocked" });
+      await db.update(agents).set({ adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-luna" },
+      }).where(eq(agents.id, f.agentId));
+      let gated = false;
+      const factory = vi.fn(() => { throw new Error("provider must not start"); });
+      const heartbeat = heartbeatService(db, {
+        nativeSessionBackendFactory: factory,
+        beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
+          if (stage !== "dispatch" || gated) return;
+          gated = true;
+          expect((await heartbeat.getRun(runId))?.runtimeMode).toBe("native");
+          await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+            kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Wait for the existing technical response" } });
+        },
+      });
+      const repair = await heartbeat.wakeup(f.agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+        requestedByActorType: "system", requestedByActorId: "recovery",
+        payload: { issueId: f.issueId },
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, retryOfRunId: f.runId,
+          dispositionRepairSourceRunId: f.runId, source: "issue.legacy_disposition_repair",
+          legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } },
+      });
+      expect(repair).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      expect(gated).toBe(true);
+      const settled = await heartbeat.getRun(repair!.id);
+      expect(settled).toMatchObject({ runtimeMode: "native", status: "cancelled", errorCode: "legacy_disposition_repair_suppressed" });
+      expect(settled?.runnerProfileJson?.[LEGACY_DISPOSITION_SUPPRESSION_KEY]).toBeUndefined();
+      expect(isSuppressedLegacyDispositionDispatch(settled!)).toBe(false);
+      expect(settled?.executionStatusDeliveryId).toBeTruthy();
+      expect(factory).not.toHaveBeenCalled();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+      expect(mockExecutePaperclipNativeSession).not.toHaveBeenCalled();
+    });
+  });
+
   it("preserves a persisted issue monitor as the durable external-wait path", async () => {
     const { companyId, agentId, issueId } = await seedStrandedIssueFixture({
       status: "in_progress",
@@ -15585,6 +15671,64 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(decision?.reasonCode).toBe("board_response_wait_superseded");
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, fixture.companyId))).toHaveLength(1);
     expect(await hasCommittedNativeBoardResponseWait(db, fixture)).toBe(true);
+  });
+
+  describe("a run the reassignment route stops before dispatch", () => {
+    // The route stops the old assignee's run, recovery settles its hold, and
+    // only then does the route save the new assignee.
+    async function reassignPreparingRun(evidence: { processPid?: number; logBytes?: number } = {}) {
+      const fixture = await seedRunFixture({ runtimeMode: "legacy", adapterType: "claude_local", agentStatus: "idle" });
+      const { companyId, issueId, runId } = fixture;
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+      await db.update(heartbeatRuns).set({ executionStage: "preparing" }).where(eq(heartbeatRuns.id, runId));
+      const heartbeat = heartbeatService(db);
+      const cancelled = await heartbeat.cancelRun(runId, "Cancelled before issue reassignment", {
+        errorCode: "issue_reassigned",
+        resultJson: { reassignmentStopConfirmed: true, issueMutationStopId: randomUUID() },
+        eventMessage: "run cancelled before issue reassignment",
+        eventPayload: { issueId },
+      });
+      expect(cancelled).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+      // A process or a log written before the stop is evidence of dispatch.
+      if (evidence.processPid !== undefined || evidence.logBytes !== undefined) {
+        await db.update(heartbeatRuns).set(evidence).where(eq(heartbeatRuns.id, runId));
+      }
+      const { settleUnrecoverableExecutions } = await import("../services/execution-recovery-resolution.js");
+      await settleUnrecoverableExecutions(db);
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(hold).toMatchObject({ status: "resolved", evidence: { runId, automaticRecovery: { replay: "blocked" } } });
+      const newAgentId = randomUUID();
+      await db.insert(agents).values({ id: newAgentId, companyId, name: "NewOwner", role: "engineer", status: "idle",
+        adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+      await db.update(issues).set({ assigneeAgentId: newAgentId }).where(eq(issues.id, issueId));
+      const queuedId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: queuedId, companyId, agentId: newAgentId,
+        status: "queued", contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+      const { createPostgresRunDispatchAdapter } = await import("../modules/run-dispatch/adapters/postgres.js");
+      const admission = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: queuedId,
+        expectedStatus: "queued", now: new Date() });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      return { ...fixture, admission, issue: issue!, blocker: await getExecutionBlocker(db, companyId, issueId) };
+    }
+
+    it("leaves the task wakeable by its new assignee when the run had no process and no log", async () => {
+      const { admission, issue, blocker } = await reassignPreparingRun();
+      expect(blocker).toBeNull();
+      expect(admission).not.toMatchObject({ errorCode: "execution_reconciliation_required" });
+      expect(issue.status).not.toBe("blocked");
+    });
+
+    it("keeps the hold when the run had a process", async () => {
+      const { admission, blocker } = await reassignPreparingRun({ processPid: 4242 });
+      expect(blocker).toMatchObject({ cause: "legacy_execution_requires_reconciliation" });
+      expect(admission).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    });
+
+    it("keeps the hold when the run wrote a log but has no process", async () => {
+      const { admission, blocker } = await reassignPreparingRun({ logBytes: 512 });
+      expect(blocker).toMatchObject({ cause: "legacy_execution_requires_reconciliation" });
+      expect(admission).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+    });
   });
 
   describe("paused maintenance over committed native passive waits", () => {
