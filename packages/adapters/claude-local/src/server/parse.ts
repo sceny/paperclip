@@ -22,12 +22,14 @@ const URL_RE = /(https?:\/\/[^\s'"`<>()[\]{};,!?]+[^\s'"`<>()[\]{};,!.?:]+)/gi;
 
 const CLAUDE_TRANSIENT_UPSTREAM_RE =
   /(?:rate[-\s]?limit(?:ed)?|rate_limit_error|too\s+many\s+requests|\b429\b|overloaded(?:_error)?|server\s+overloaded|service\s+unavailable|\b503\b|\b529\b|high\s+demand|try\s+again\s+later|temporarily\s+unavailable|throttl(?:ed|ing)|throttlingexception|servicequotaexceededexception|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached)/i;
+// "You've hit your limit", "... your session limit", and the org wording
+// "... your org's monthly spend limit": up to four words before "limit".
 const CLAUDE_PROVIDER_QUOTA_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w'’-]+\s+){0,4}limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
 const CLAUDE_MODEL_NOT_FOUND_RE =
   /(?:\b404\b[\s\S]{0,120})?(?:model[\s_-]*(?:not[\s_-]*found|does not exist|unknown|invalid)|unknown[\s_-]*model)/i;
 const CLAUDE_EXTRA_USAGE_RESET_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w'’-]+\s+){0,4}limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,200}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
 
 /**
  * Sum the per-model usage ledger from a Claude CLI result event. The result
@@ -514,9 +516,39 @@ function nextClockTimeInTimeZone(input: {
   return retryAt;
 }
 
+const CLAUDE_RESET_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+// A dated reset ("Dec 4, 3am") names no year: take the one that puts it nearest
+// now. A reset already past gives no retry time, so the default backoff applies.
+function datedClaudeResetTime(input: {
+  now: Date;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  timeZoneHint?: string | null;
+}): Date | null {
+  const timeZone = input.timeZoneHint ? normalizeResetTimeZone(input.timeZoneHint) : null;
+  const year = timeZone ? readTimeZoneParts(input.now, timeZone).year : input.now.getFullYear();
+  const candidates = [year - 1, year, year + 1]
+    .map((candidateYear) =>
+      timeZone
+        ? dateFromTimeZoneWallClock({ year: candidateYear, month: input.month, day: input.day, hour: input.hour, minute: input.minute, timeZone })
+        : new Date(candidateYear, input.month - 1, input.day, input.hour, input.minute, 0, 0),
+    )
+    .filter((candidate): candidate is Date => candidate !== null && !Number.isNaN(candidate.getTime()));
+  if (candidates.length === 0) return null;
+  const distance = (date: Date) => Math.abs(date.getTime() - input.now.getTime());
+  const nearest = candidates.reduce((best, candidate) => (distance(candidate) < distance(best) ? candidate : best));
+  return nearest.getTime() > input.now.getTime() ? nearest : null;
+}
+
 function parseClaudeResetClockTime(clockText: string, now: Date, timeZoneHint?: string | null): Date | null {
   const normalized = clockText.trim().replace(/\s+/g, " ");
-  const match = normalized.match(/^(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\.?/i);
+  const dated = normalized.match(
+    /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? (\d{1,2})(?:st|nd|rd|th)?,? (?:at )?(.*)$/i,
+  );
+  const match = (dated ? dated[3] ?? "" : normalized).match(/^(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\.?/i);
   if (!match) return null;
 
   const hour12 = Number.parseInt(match[1] ?? "", 10);
@@ -526,6 +558,19 @@ function parseClaudeResetClockTime(clockText: string, now: Date, timeZoneHint?: 
 
   let hour24 = hour12 % 12;
   if ((match[3] ?? "").toLowerCase() === "p") hour24 += 12;
+
+  if (dated) {
+    const day = Number.parseInt(dated[2] ?? "", 10);
+    if (!Number.isInteger(day) || day < 1 || day > 31) return null;
+    return datedClaudeResetTime({
+      now,
+      month: CLAUDE_RESET_MONTHS.indexOf((dated[1] ?? "").toLowerCase()) + 1,
+      day,
+      hour: hour24,
+      minute,
+      timeZoneHint,
+    });
+  }
 
   if (timeZoneHint) {
     const explicitRetryAt = nextClockTimeInTimeZone({
