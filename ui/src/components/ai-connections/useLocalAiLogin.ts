@@ -5,6 +5,8 @@ import { describeError } from "@/api/errors";
 
 type LoginAttempt = Pick<LocalAiLoginAttempt, "sessionId" | "command">;
 
+const CODE_VERIFY_TIMEOUT_MS = 30_000;
+
 /** Every authentication host uses the same local credential check and login lifecycle. */
 export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLoginIntent, enabled: boolean, resumeSessionId?: string | null) {
   const isolated = true;
@@ -14,12 +16,14 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null);
   const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [accountLabel, setAccountLabel] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
   const latestIntent = useRef(intent);
   const restartRequested = useRef(false);
   const checkRef = useRef<(() => Promise<void>) | null>(null);
   const fastPollRemaining = useRef(0);
+  const verifyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pending = useRef<Promise<unknown>>(Promise.resolve());
   const current = useRef<{ key: string; companyId: string; request: Promise<LoginAttempt> } | null>(null);
   function cancelCurrent() {
@@ -35,7 +39,9 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
   const target = JSON.stringify({ ...intent, name: undefined });
   useEffect(() => {
     setAttempt(null);
+    clearTimeout(verifyTimer.current);
     setError(null);
+    setSubmitError(null);
     setAccountLabel(null);
     setStatus(null);
     setAuthorizationUrl(null);
@@ -70,6 +76,10 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
         });
         if (cancelled || (isolated && current.current?.request !== request)) return;
         setStatus(next.status);
+        if (next.status === "ready") {
+          clearTimeout(verifyTimer.current);
+          setSubmitError(null);
+        }
         setAuthorizationUrl(next.authorizationUrl ?? null);
         setCode(next.code ?? null);
         setAccountLabel(next.accountLabel ?? null);
@@ -97,6 +107,7 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
       checkRef.current = null;
       fastPollRemaining.current = 0;
       clearTimeout(timer);
+      clearTimeout(verifyTimer.current);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onFocus);
       // Navigation is not cancellation. The server resumes this bounded attempt
@@ -111,15 +122,17 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
     code,
     accountLabel,
     status,
-    preparing: active && !status && !error,
-    error,
+    preparing: active && !status && !error && !submitError,
+    error: submitError ?? error,
     cancel: () => {
       cancelCurrent();
       setAttempt(null);
       setStatus(null);
       setAuthorizationUrl(null);
       setCode(null);
+      clearTimeout(verifyTimer.current);
       setError(null);
+      setSubmitError(null);
     },
     retry: () => { restartRequested.current = true; cancelCurrent(); setGeneration((value) => value + 1); },
     submitCode: async (browserCode: string) => {
@@ -127,13 +140,16 @@ export function useLocalAiLogin(companyId: string | null, intent: AiConnectionLo
       try {
         await aiConnectionsApi.submitLocalLoginCode(companyId, attempt.sessionId, browserCode);
         setError(null);
+        setSubmitError(null);
+        clearTimeout(verifyTimer.current);
+        verifyTimer.current = setTimeout(() => setSubmitError("That code did not work or expired. Start sign-in again."), CODE_VERIFY_TIMEOUT_MS);
         fastPollRemaining.current = 10;
         void checkRef.current?.();
       } catch (cause) {
         if (latestIntent.current.provider === "google") {
           void checkRef.current?.();
         } else {
-          setError("Could not submit the authorization code. Start sign-in again.");
+          setSubmitError("Could not submit the authorization code. Start sign-in again.");
         }
         throw cause;
       }

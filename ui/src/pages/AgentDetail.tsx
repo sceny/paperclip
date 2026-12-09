@@ -7,6 +7,7 @@ import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgent
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
+import { AiConnectionRunReconnect } from "@/components/ai-connections/AiConnectionRunReconnect";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
@@ -1183,6 +1184,7 @@ export function AgentDetail() {
           selectedRunId={urlRunId ?? null}
           adapterType={agent.adapterType}
           adapterConfig={agent.adapterConfig}
+          aiConnectionBound={Boolean(agent.runtimeConfig?.aiConnection)}
         />
       )}
 
@@ -2866,6 +2868,7 @@ export function RunsTab({
   selectedRunId,
   adapterType,
   adapterConfig,
+  aiConnectionBound,
 }: {
   runs: HeartbeatRun[];
   companyId: string;
@@ -2874,6 +2877,7 @@ export function RunsTab({
   selectedRunId: string | null;
   adapterType: string;
   adapterConfig: Record<string, unknown>;
+  aiConnectionBound: boolean;
 }) {
   const { isMobile } = useSidebar();
 
@@ -2907,7 +2911,7 @@ export function RunsTab({
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to runs
           </Link>
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} aiConnectionBound={aiConnectionBound} />
         </div>
       );
     }
@@ -2938,7 +2942,7 @@ export function RunsTab({
       {/* Right: run detail — natural height, page scrolls */}
       {selectedRun && (
         <div className="flex-1 min-w-0 pl-4">
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} aiConnectionBound={aiConnectionBound} />
         </div>
       )}
     </div>
@@ -2982,7 +2986,7 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
   );
 }
 
-function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown> }) {
+function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, aiConnectionBound }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; aiConnectionBound: boolean }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { data: hydratedRun } = useQuery({
@@ -2994,6 +2998,9 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
     ),
   });
   const run = hydratedRun ?? initialRun;
+  const runConnectionId = asRecord(run.contextSnapshot?.aiConnection)?.connectionId;
+  const runAiConnectionId = typeof runConnectionId === "string" ? runConnectionId : undefined;
+  const runUsedAiConnection = aiConnectionBound || Boolean(runAiConnectionId);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
@@ -3368,7 +3375,15 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                 {run.errorCode && <span className="text-muted-foreground ml-1">({run.errorCode})</span>}
               </div>
             )}
-            {run.errorCode === "claude_auth_required" && adapterType === "claude_local" && (
+            {run.errorCode === "claude_auth_required" && adapterType === "claude_local" && runUsedAiConnection && (
+              <AiConnectionRunReconnect
+                companyId={run.companyId}
+                agentId={run.agentId}
+                provider="anthropic"
+                connectionId={runAiConnectionId}
+              />
+            )}
+            {run.errorCode === "claude_auth_required" && adapterType === "claude_local" && !runUsedAiConnection && (
               <div className="space-y-2">
                 <Button
                   variant="outline"
