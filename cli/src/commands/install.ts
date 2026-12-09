@@ -244,20 +244,23 @@ function gitBuildEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return env;
 }
 
-const CLAUDE_BRIDGE_PACKAGE = "@agentclientprotocol/claude-agent-acp";
-const CLAUDE_RUNTIME_PACKAGE = "@anthropic-ai/claude-agent-sdk";
+const PINNED_BRIDGES: Array<{ bridge: string; runtime: string }> = [
+  { bridge: "@agentclientprotocol/claude-agent-acp", runtime: "@anthropic-ai/claude-agent-sdk" },
+  { bridge: "@agentclientprotocol/codex-acp", runtime: "@openai/codex" },
+];
 
-// npm ignores the checkout's `pnpm.overrides`, so the Claude bridge that the payload
-// hoists to its top level (adapter-claude-local resolves it by ancestor bin) would keep
-// the SDK the bridge declares instead of the one the workspace qualified. Read the pin
-// from the checkout's root manifest so the payload and the workspace cannot drift.
+// npm ignores the checkout's `pnpm.overrides`, so a bridge that the payload hoists to its
+// top level (the adapters resolve it by ancestor bin) would keep the runtime the bridge
+// declares instead of the one the workspace qualified. A `bridge@version` key in an npm
+// override holds the bridge at that version too. Read the pins from the checkout's root
+// manifest so the payload and the workspace cannot drift.
 export function resolveGitInstallOverrides(checkoutPath: string): Record<string, Record<string, string>> {
   const rootPackage = JSON.parse(fs.readFileSync(path.join(checkoutPath, "package.json"), "utf8")) as { pnpm?: { overrides?: Record<string, string> } };
   const overrides: Record<string, Record<string, string>> = {};
   for (const [selector, version] of Object.entries(rootPackage.pnpm?.overrides ?? {})) {
     const [bridge, runtime] = selector.split(">");
-    if (runtime !== CLAUDE_RUNTIME_PACKAGE || !bridge?.startsWith(`${CLAUDE_BRIDGE_PACKAGE}@`)) continue;
-    overrides[bridge] = { [CLAUDE_RUNTIME_PACKAGE]: version };
+    if (!bridge || !PINNED_BRIDGES.some((pin) => pin.runtime === runtime && bridge.startsWith(`${pin.bridge}@`))) continue;
+    overrides[bridge] = { [runtime as string]: version };
   }
   return overrides;
 }
