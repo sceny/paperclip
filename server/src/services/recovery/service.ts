@@ -830,11 +830,12 @@ export function classifyContinuationFailure(
     };
   }
   // The host stopped while the run waited to start (sleep, stall). The work did not fail, so waiting longer is
-  // the only cost and the task is never moved to blocked for it.
+  // the only cost. The sweep keeps the upstream bound on its own successors; the long wait for a sleeping host
+  // is the free retry lane in `scheduleBoundedRetryForRun`, which these successors do not count against.
   if (errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE) {
     return {
       kind: "transient_infra",
-      maxAttempts: Number.MAX_SAFE_INTEGER,
+      maxAttempts: CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS,
       baseBackoffMs: CONTINUATION_RECOVERY_TRANSIENT_BASE_BACKOFF_MS,
       maxBackoffMs: CONTROLLER_LEASE_LOST_MAX_BACKOFF_MS,
       errorCode,

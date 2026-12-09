@@ -4,9 +4,9 @@ import { classifyRunLiveness } from "../run-liveness.js";
 import { classifyContinuationFailure } from "./service.js";
 
 describe("classifyContinuationFailure for a host stop or a Claude sign-in", () => {
-  it("keeps waiting for a lost controller lease instead of giving up after a fixed number of tries", () => {
+  it("backs off a lost controller lease up to ten minutes and keeps the upstream bound on sweep successors", () => {
     const classification = classifyContinuationFailure({ errorCode: "controller_lease_lost", error: "Legacy controller lease lost", resultJson: null } as never);
-    expect(classification).toMatchObject({ kind: "transient_infra", maxAttempts: Number.MAX_SAFE_INTEGER });
+    expect(classification).toMatchObject({ kind: "transient_infra", maxAttempts: 3 });
     expect(classification.maxBackoffMs).toBeLessThanOrEqual(10 * 60_000);
   });
 
