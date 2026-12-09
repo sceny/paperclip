@@ -150,6 +150,8 @@ if [ -e "$BUILD_DIR" ]; then
   b merge --abort 2>/dev/null || true
   b reset --hard -q
   b clean -fdxq -e node_modules
+  # clean keeps nested node_modules, so a half-removed provider-assets tree survives and fails Copilot verification
+  rm -rf "$BUILD_DIR/packages/paperclip-runner/provider-assets" "$BUILD_DIR/server/provider-assets"
   b checkout -q -B "$TMP_BRANCH" "$BASE_SHA"
 else
   g worktree add -q -B "$TMP_BRANCH" "$BUILD_DIR" "$BASE_SHA"
