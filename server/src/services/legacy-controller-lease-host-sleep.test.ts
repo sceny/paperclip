@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, closeLivenessDb, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import {
-  hasLiveLegacyController, LEGACY_CONTROLLER_LEASE_MS, LEGACY_CONTROLLER_RENEW_MS, legacyControllerBootId,
+  handoffLegacyControllerPreparation, hasLiveLegacyController, LEGACY_CONTROLLER_LEASE_MS, LEGACY_CONTROLLER_RENEW_MS, legacyControllerBootId,
   legacyControllerClaim, LegacyControllerLeaseLostError, renewLegacyControllerLease, revokeExpiredLegacyController,
   watchLegacyControllerLease,
 } from "./legacy-controller-lease.js";
@@ -142,6 +142,13 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(controller.signal.reason).toBeInstanceOf(LegacyControllerLeaseLostError);
       expect(controller.signal.reason.leaseLossCause).toBe("renewal_rejected");
     } finally { watch.stop(); }
+  });
+
+  it("a controller that handed its preparation to the next boot cannot renew afterwards", async () => {
+    const run = await seed();
+    await db.update(heartbeatRuns).set({ executionStage: "preparing" }).where(eq(heartbeatRuns.id, run.id));
+    expect(await handoffLegacyControllerPreparation(db, run, sql`'portable-lease'`, () => {})).toBe(true);
+    expect(await renewLegacyControllerLease(db, run, "dispatching")).toBe(false);
   });
 
   it("never turns a terminal run back into owned execution", async () => {

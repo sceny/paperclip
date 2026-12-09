@@ -190,7 +190,8 @@ function legacyPreparationStage() {
 export async function handoffLegacyControllerPreparation(db: Db, run: Run, preparationLease: SQL<string | null>, onHandoff: () => void) {
   return db.transaction(async tx => {
     await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id });
-    const [released] = await tx.update(heartbeatRuns).set({ controllerLeaseExpiresAt: sql`clock_timestamp()` })
+    // The replaced boot id is the fence: an expired lease alone no longer stops this controller from renewing.
+    const [released] = await tx.update(heartbeatRuns).set({ controllerBootId: randomUUID(), controllerLeaseExpiresAt: sql`clock_timestamp()` })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
         eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
         legacyPreparationStage(), sql`${preparationLease} is not null`)).returning({ id: heartbeatRuns.id });
