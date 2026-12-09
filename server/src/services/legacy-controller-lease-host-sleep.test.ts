@@ -130,6 +130,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await hasLiveLegacyController(db, saved)).toBe(true);
   });
 
+  it("refuses native admission an expired lease that the same controller could still renew", async () => {
+    const run = await seed();
+    await expire(run.id);
+    expect(await renewLegacyControllerLease(db, run, undefined, { unexpiredOnly: true })).toBe(false);
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(saved.controllerLeaseExpiresAt!.getTime()).toBeLessThan(Date.now());
+    expect(await renewLegacyControllerLease(db, run, undefined, { unexpiredOnly: true })).toBe(false);
+    expect(await renewLegacyControllerLease(db, run)).toBe(true);
+    expect(await renewLegacyControllerLease(db, run, undefined, { unexpiredOnly: true })).toBe(true);
+  });
+
   it("an expired controller cannot renew or dispatch after a reaper revokes its identity", async () => {
     const run = await seed();
     await expire(run.id);

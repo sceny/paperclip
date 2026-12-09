@@ -59,9 +59,12 @@ type RenewalOutcome = "renewed" | "rejected" | "busy";
 async function renewLegacyControllerLeasesInTransaction(
   tx: Db,
   targets: RenewalTarget[],
+  options: { unexpiredOnly?: boolean } = {},
 ): Promise<Map<string, RenewalOutcome>> {
   const requested = sql.join(targets.map(target => sql`(${target.id}::uuid, ${target.companyId}::uuid)`), sql`, `);
   const dispatching = targets.filter(target => target.stage === "dispatching").map(target => sql`${target.id}::uuid`);
+  const unexpiredOnly = options.unexpiredOnly
+    ? sql`and r.controller_lease_expires_at > clock_timestamp()` : sql``;
   const stage = dispatching.length
     ? sql`case when r.id in (${sql.join(dispatching, sql`, `)}) then 'dispatching' else r.execution_stage end`
     : sql`r.execution_stage`;
@@ -77,6 +80,7 @@ async function renewLegacyControllerLeasesInTransaction(
       from examined e
       where r.id = e.id and r.runtime_mode = 'legacy' and r.status = 'running'
         and r.controller_boot_id = ${legacyControllerBootId}
+        ${unexpiredOnly}
       returning r.id
     )
     select q.id::text as id, exists (select 1 from renewed n where n.id = q.id) as renewed,
@@ -91,9 +95,12 @@ export async function renewLegacyControllerLease(
   db: Db,
   run: Pick<Run, "id" | "companyId" | "controllerBootId">,
   stage?: "dispatching",
+  // Native admission retires the legacy owner for good, so it asks for an unexpired lease. Only the
+  // controller's own watcher revives a lapsed lease under its boot id.
+  options: { unexpiredOnly?: boolean } = {},
 ): Promise<boolean> {
   const outcomes = await db.transaction(tx => renewLegacyControllerLeasesInTransaction(tx as unknown as Db,
-    [{ id: run.id, companyId: run.companyId, stage }]));
+    [{ id: run.id, companyId: run.companyId, stage }], options));
   return outcomes.get(run.id) === "renewed";
 }
 
