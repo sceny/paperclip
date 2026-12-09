@@ -85,3 +85,6 @@
 |@paperclipai/server| src/__tests__/workspace-runtime.test.ts > realizeExecutionWorkspace > provisions worktree-local pnpm node_modules instead of reusing base-repo links
 |@paperclipai/server| src/__tests__/workspace-runtime.test.ts > realizeExecutionWorkspace > reinstalls worktree-local pnpm dependencies when package metadata changes
 |@paperclipai/server| src/__tests__/workspace-runtime.test.ts > realizeExecutionWorkspace > retries worktree-local pnpm install without a frozen lockfile when the lockfile is outdated
+
+# ssh-remote-workspace-heartbeat-claude: ssh refuses /etc/ssh/ssh_config.d/20-omarchy-keepalive.conf ("Bad owner or permissions") under the gate runner's user mapping; identical on plain upstream v2026.1207.0 (checked alone 2026-12-09). Box config, not our code.
+|@paperclipai/server| src/services/ssh-remote-workspace-heartbeat-claude.integration.test.ts [ server/src/services/ssh-remote-workspace-heartbeat-claude.integration.test.ts ]
