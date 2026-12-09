@@ -102,6 +102,12 @@ describe("parseSetupTokenPrompt", () => {
     expect(result?.prompt).toBe(SETUP_TOKEN_PROMPT);
   });
 
+  it("reads the short-link sign-in prompt of `claude auth login` 2.1.339 (live capture)", () => {
+    const result = parseSetupTokenPrompt(readFixture("auth-login-2.1.339-prompt.txt"));
+    expect(result?.url).toBe("https://claude.ai/oauth/authorize?Qm3vT9xLp2Ds7Wk4Hn8Jc5Rb1Yf6Ue0Za-Gi_Ao3Xt");
+    expect(result?.prompt).toBe(SETUP_TOKEN_PROMPT);
+  });
+
   it("returns the exact claude.com URL and prompt from a complete output", () => {
     const result = parseSetupTokenPrompt(completeOutput(CLAUDE_COM_URL));
     expect(result).not.toBeNull();
