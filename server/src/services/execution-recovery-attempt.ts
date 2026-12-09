@@ -29,13 +29,20 @@ export const SERVER_RESTART_RETRY_REASON = "server_restart";
 export const SERVER_RESTART_RETRY_MAX_ATTEMPTS = 6;
 export const SERVER_RESTART_RETRY_WINDOW_MS = 60 * 60_000;
 
-/** Retry lanes that keep their own counter and never spend failures. */
-const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
-  "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
-  INTERRUPTED_PREPARATION_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SERVER_RESTART_RETRY_REASON,
-  ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, NATIVE_RESUME_REFUSED_CONTINUATION_CODE,
-  CONTROLLER_LEASE_LOST_RETRY_REASON, AI_CREDENTIAL_RENEWED_RETRY_REASON,
-]);
+/**
+ * Retry lanes that keep their own counter and never spend failures. Built on first use: the run-dispatch
+ * barrel imports this module, so its constants do not exist yet while this module loads.
+ */
+let unchargedRetryLanes: ReadonlySet<string> | undefined;
+function isUnchargedRetryLane(reason: string): boolean {
+  unchargedRetryLanes ??= new Set([
+    "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
+    INTERRUPTED_PREPARATION_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SERVER_RESTART_RETRY_REASON,
+    ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, NATIVE_RESUME_REFUSED_CONTINUATION_CODE,
+    CONTROLLER_LEASE_LOST_RETRY_REASON, AI_CREDENTIAL_RENEWED_RETRY_REASON,
+  ]);
+  return unchargedRetryLanes.has(reason);
+}
 
 type RetryRun = {
   scheduledRetryAttempt?: number | null;
@@ -105,7 +112,7 @@ function historicalFailureCount(run: RetryRun): number {
 export function executionRetryAccounting(run: RetryRun): ExecutionRetryAccounting {
   const saved = savedAccounting(run);
   const reason = run.scheduledRetryReason ?? "";
-  const nonFailureLane = reason === "max_turns_continuation" || reason === "issue_disposition_repair" || UNCHARGED_RETRY_LANES.has(reason);
+  const nonFailureLane = reason === "max_turns_continuation" || reason === "issue_disposition_repair" || isUnchargedRetryLane(reason);
   const interruptedPreparations = Math.max(saved?.interruptedPreparations ?? 0,
     reason === INTERRUPTED_PREPARATION_RETRY_REASON ? count(run.scheduledRetryAttempt) ?? 0 : 0);
   const storageWaits = Math.max(saved?.storageWaits ?? 0,
@@ -147,7 +154,7 @@ export function executionRetryAttemptCount(run: RetryRun, reason: string): numbe
   if (reason === INTERRUPTED_PREPARATION_RETRY_REASON) return executionRetryAccounting(run).interruptedPreparations ?? 0;
   if (reason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) return executionRetryAccounting(run).storageWaits ?? 0;
   if (reason === AGENT_DIRECTORY_WAIT_RETRY_REASON) return executionRetryAccounting(run).agentDirectoryWaits ?? 0;
-  if (UNCHARGED_RETRY_LANES.has(reason)) {
+  if (isUnchargedRetryLane(reason)) {
     return run.scheduledRetryReason === reason ? count(run.scheduledRetryAttempt) ?? 0 : 0;
   }
   const accounting = executionRetryAccounting(run);
@@ -166,6 +173,6 @@ export function accountingForScheduledRetry(run: RetryRun, reason: string, attem
   else if (reason === INTERRUPTED_PREPARATION_RETRY_REASON) accounting.interruptedPreparations = attempt;
   else if (reason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) accounting.storageWaits = attempt;
   else if (reason === AGENT_DIRECTORY_WAIT_RETRY_REASON) accounting.agentDirectoryWaits = attempt;
-  else if (!UNCHARGED_RETRY_LANES.has(reason)) accounting.failureRetries = attempt;
+  else if (!isUnchargedRetryLane(reason)) accounting.failureRetries = attempt;
   return accounting;
 }
