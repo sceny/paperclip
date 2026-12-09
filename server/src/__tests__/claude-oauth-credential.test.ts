@@ -12,7 +12,7 @@ const stored = JSON.stringify({ claudeAiOauth: oauth });
 describe("Claude OAuth credential", () => {
   it("treats a plain token as a legacy value that never refreshes", () => {
     expect(parseStoredClaudeOauth("sk-ant-oat01-plain")).toBeNull();
-    expect(claudeAccessTokenOf("sk-ant-oat01-plain")).toBe("sk-ant-oat01-plain");
+    expect(claudeAccessTokenOf("sk-ant-oat01-plain", "run")).toBe("sk-ant-oat01-plain");
   });
 
   it("rejects documents that cannot be renewed", () => {
