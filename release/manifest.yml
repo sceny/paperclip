@@ -41,3 +41,9 @@ branches:
     parent: SCE-2933
     pr:
     dependsOn: [fix/claude-login-refresh]
+  # Git install applies the Claude SDK pin to the npm payload (1 commit on v2026.1207.0), so an agent with no
+  # agentCommand gets SDK 0.3.328. Replaces release/post-install-fix-acp-sdk.sh.
+  - branch: fix/git-install-claude-sdk-pin-v2026.1207.0
+    kind: upstream-request
+    parent: PAP-131
+    pr:
