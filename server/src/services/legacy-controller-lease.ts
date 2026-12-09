@@ -51,6 +51,11 @@ export function legacyControllerClaim(runtimeMode: string) {
 type RenewalTarget = Pick<Run, "id" | "companyId"> & { stage?: "dispatching" };
 type RenewalOutcome = "renewed" | "rejected" | "busy";
 
+// A host suspend can advance PostgreSQL's wall clock past the lease while it
+// pauses this process's renewal timer. The boot id is the ownership fence, not the
+// expiry: recovery's revocation swaps that id in the same row-locked statement
+// family, so a revoked lease fails the renewal below. A lease nobody claimed is
+// safe to renew under the same id.
 async function renewLegacyControllerLeasesInTransaction(
   tx: Db,
   targets: RenewalTarget[],
@@ -72,7 +77,6 @@ async function renewLegacyControllerLeasesInTransaction(
       from examined e
       where r.id = e.id and r.runtime_mode = 'legacy' and r.status = 'running'
         and r.controller_boot_id = ${legacyControllerBootId}
-        and r.controller_lease_expires_at > clock_timestamp()
       returning r.id
     )
     select q.id::text as id, exists (select 1 from renewed n where n.id = q.id) as renewed,
@@ -371,6 +375,10 @@ export function watchLegacyControllerLease(
   let renewalFailed = false;
   const renewalsInFlight = new Set<{ startedAt: number }>();
   let deadlineDueAt = 0;
+  let deadlineGrace = false;
+  // A suspend shows as the first deadline running late; the grace that follows
+  // would otherwise hide that lateness from the final loss record.
+  let graceLateMs = 0;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const lost = (cause: LegacyControllerLeaseLossCause, atDeadline = false) => {
     if (stopped || controller.signal.aborted) return;
@@ -379,7 +387,7 @@ export function watchLegacyControllerLease(
     controller.abort(new LegacyControllerLeaseLostError(cause, {
       sinceRenewalMs: now - lastRenewedAt,
       renewalPendingMs: renewalsInFlight.size > 0 ? now - oldestRenewal : null,
-      deadlineLateMs: atDeadline ? Math.max(0, now - deadlineDueAt) : null,
+      deadlineLateMs: atDeadline ? Math.max(0, now - deadlineDueAt, graceLateMs) : null,
       renewalCount,
     }));
   };
@@ -387,9 +395,27 @@ export function watchLegacyControllerLease(
   const armDeadline = (delayMs: number) => {
     clearTimeout(deadline);
     deadlineDueAt = Date.now() + delayMs;
-    deadline = setTimeout(deadlinePassed, delayMs);
+    deadline = setTimeout(onDeadline, delayMs);
     deadline.unref();
   };
+  // The first deadline is not final. After a host suspend it is the first
+  // callback to run, and the lease may have lapsed in the database without
+  // anyone claiming it. The same boot id proves ownership once more before the
+  // adapter is aborted; a renewal still in flight gets one more lease period.
+  function onDeadline() {
+    if (stopped) return;
+    if (!deadlineGrace) graceLateMs = Math.max(0, Date.now() - deadlineDueAt);
+    if (pending) {
+      if (deadlineGrace) return deadlinePassed();
+      deadlineGrace = true;
+      armDeadline(LEGACY_CONTROLLER_LEASE_MS);
+      return;
+    }
+    if (deadlineGrace) return deadlinePassed();
+    deadlineGrace = true;
+    armDeadline(LEGACY_CONTROLLER_LEASE_MS);
+    tick();
+  }
   const initialRemainingMs = (run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now();
   armDeadline(Math.max(0, initialRemainingMs));
   const assertOwned = async (stage?: "dispatching") => {
@@ -445,6 +471,8 @@ export function watchLegacyControllerLease(
       lastRenewedAt = Date.now();
       renewalCount += 1;
       renewalFailed = false;
+      deadlineGrace = false;
+      graceLateMs = 0;
       armDeadline(Math.max(0, LEGACY_CONTROLLER_LEASE_MS - (Date.now() - renewedFrom)));
     }
   };
