@@ -2,8 +2,9 @@
 #   base        upstream point prod is built on: a git ref, or a release name. Missing = upstream/master.
 #   baseCommit  upstream commit of `base`. Needed when `base` is not a git ref (the beta has no git tag).
 #               Must be part of upstream/master. If `base` is also a ref, both must point to the same commit.
-base: v2026.1012.1-beta.0
-baseCommit: 1b4c803816e82b0265c8422e1a804327a7ed8c54
+# Base moved 2026-12-08 from the 10-12 beta to the stable release v2026.1207.0 (a git tag). All branches below are rebased on it.
+base: v2026.1207.0
+baseCommit: 89c6e38ad182962d6deb99f58580b822131316f2
 # Every branch entry:
 #   branch    branch name on origin (the fork)
 #   kind      upstream-request | fork-patch
@@ -11,49 +12,32 @@ baseCommit: 1b4c803816e82b0265c8422e1a804327a7ed8c54
 #   pr        pull request URL, or empty
 #   dependsOn optional list of branches that must be listed earlier
 branches:
-  - branch: fix/ai-reconnect-missing-credential
-    kind: upstream-request
-    parent: PAP-22
-    pr:
-  # Beta port: feat/manual-project-pause is rebased on newer upstream/master and conflicts with the beta
-  # (one import line in server/src/services/projects.ts). The port is the same 3 commits on top of the beta.
-  # The pull request stays on feat/manual-project-pause. Drop the port when `base` moves past the conflict.
-  - branch: beta-port/feat/manual-project-pause
+  # Manual project pause and resume (5 commits). Request branch rebased on v2026.1207.0.
+  - branch: feat/manual-project-pause-v2026.1207.0
     kind: upstream-request
     parent: PAP-9
     pr:
-  # Beta port: fix/ai-connection-renewal-after-auth-failure is on newer upstream and conflicts with the beta
-  # (ui/src/pages/AgentDetail.tsx, server/src/app.ts, server/src/routes/ai-connections.ts). The port is the same 9 own commits on top of the beta.
-  # The pull request stays on fix/ai-connection-renewal-after-auth-failure. Drop the port when `base` moves past the conflict.
-  - branch: beta-port/fix/ai-connection-renewal-after-auth-failure
+  # Reconnect from a failed Claude run: resume the task, close the sign-in card (8 commits).
+  - branch: rebase-1207/fix/ai-connection-renewal-after-auth-failure
     kind: upstream-request
     parent: PAP-59
     pr:
-  # Beta port: fix/claude-login-refresh (the request branch, on newer upstream) conflicts with
-  # fix/ai-reconnect-missing-credential in server/src/services/ai-connections.ts when picked onto the beta.
-  # The own commits of fix/claude-login-refresh and its review fixes, context adapted to the beta, plus the upstream commits the beta lacks
-  # (lease-loss attribution and retry, the private lease pool, the retry after a restart, authenticationFailureState).
-  # The pull request stays on fix/claude-login-refresh. Drop the port when `base` moves past those upstream commits.
-  - branch: beta-port/fix/claude-login-refresh
+  # Renewable Claude login, background renewal, free retry lanes for a lost lease, 2.1.339 sign-in prompt (15 commits).
+  # The closed upstream PR 17648 is not reopened; one new PR is a decision for phase 7.
+  - branch: fix/claude-login-refresh
     kind: upstream-request
     parent: PAP-85
     pr:
-    dependsOn: [fix/ai-reconnect-missing-credential]
-  # Beta port: the lease and recovery fixes live ran on top of the previous prod (c3f3820 + 8 commits, live 1abdce9),
-  # picked onto beta-port/fix/claude-login-refresh, which already carries the 4 upstream lease commits they build on.
-  # Two conflicts resolved: the lease deadline is measured from the retry that renewed it (claude-login-refresh) and
-  # gets one grace before it aborts (renew-before-abort); its retry test now expects the grace.
-  # Drop the port when `base` moves past these commits.
-  - branch: beta-port/fix/legacy-lease-recovery
+  # Legacy lease kept across host sleep, boot-id fence, recovery fixes (6 commits on top of fix/claude-login-refresh).
+  - branch: fix/legacy-lease-recovery
     kind: fork-patch
     parent: PAP-85
     pr:
-    dependsOn: [beta-port/fix/claude-login-refresh]
-  # The Claude org spend-limit wording ("You've hit your org's monthly spend limit · ... resets Dec 4, 3am (TZ)")
-  # classified as provider quota, with its dated reset parsed. On top of beta-port/fix/legacy-lease-recovery so the
-  # recovery tests it extends merge cleanly. Upstream has the same patterns: drop it when upstream fixes them.
-  - branch: beta-port/fix/claude-org-spend-limit-quota
+    dependsOn: [fix/claude-login-refresh]
+  # The Claude org spend-limit wording classified as provider quota, with its dated reset parsed (1 commit on top of
+  # fix/claude-login-refresh). Drop it when upstream fixes the patterns.
+  - branch: fix/claude-org-spend-limit-quota
     kind: fork-patch
     parent: SCE-2933
     pr:
-    dependsOn: [beta-port/fix/legacy-lease-recovery]
+    dependsOn: [fix/claude-login-refresh]
