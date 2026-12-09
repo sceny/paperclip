@@ -8,4 +8,4 @@ export REBUILD_GATE_RUNNER="/home/jca/Projects/src/github/paperclipai/paperclip-
 export GIT_CONFIG_COUNT=2
 export GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
 export GIT_CONFIG_KEY_1=credential.helper
-export GIT_CONFIG_VALUE_1='!/home/jca/.local/share/mise/installs/gh/latest/gh_*/bin/gh auth git-credential'
+export GIT_CONFIG_VALUE_1='!/usr/bin/gh auth git-credential'
