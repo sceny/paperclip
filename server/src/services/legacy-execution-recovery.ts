@@ -98,6 +98,10 @@ export function legacyExecutionNeedsReconciliation(
   // provider action happened, so there is nothing to reconcile. Its
   // continuation is bounded by the server-restart lane, not the failure count.
   if (isReplacedPreparation({ ...run, controllerBootId: run.controllerBootId ?? null })) return false;
+  // A lost controller lease and a refused sign-in are not failed attempts at the work. When the provider never
+  // started, a repeat cannot replay anything and must not wait for a person to reconcile it.
+  if ((run.errorCode === "controller_lease_lost" || run.errorCode === "claude_auth_required") &&
+      evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
   if (executionFailureRetryCount(run) >= 2) return true;
   return !(
     evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false

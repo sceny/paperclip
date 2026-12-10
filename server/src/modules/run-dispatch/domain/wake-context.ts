@@ -31,6 +31,21 @@ export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
 export function isPreparationWaitRetryReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && PREPARATION_WAIT_RETRY_REASONS.has(reason);
 }
+export const CONTROLLER_LEASE_LOST_RETRY_REASON = "controller_lease_lost";
+export const AI_CREDENTIAL_RENEWED_RETRY_REASON = "ai_credential_renewed";
+
+/**
+ * Retries after a cause outside the work: the host stopped, or a credential was renewed while the run held the old
+ * one. They never spend the failure budget, because the work itself did not fail.
+ */
+export function isFreeRetryReason(retryReason: string | null | undefined): boolean {
+  return retryReason === CONTROLLER_LEASE_LOST_RETRY_REASON || retryReason === AI_CREDENTIAL_RENEWED_RETRY_REASON;
+}
+
+/** Retries that wait for the AI subscription; the issue execution lock stays with the run while it waits. */
+export function isWaitRetryReason(retryReason: string | null | undefined): boolean {
+  return retryReason === AI_CONNECTION_BUSY_RETRY_REASON || retryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON;
+}
 export const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";
 export const INTERACTION_CONTINUATION_INFRA_WAKE_REASON = "interaction_continuation_infra_retry";
 export const RESOLVED_INTERACTION_CONTINUATION_STATUSES = new Set([

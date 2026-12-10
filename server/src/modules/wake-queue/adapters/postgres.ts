@@ -742,7 +742,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return (
         Boolean(failedChatRequestOwner) ||
         run.errorCode === "chat_failed_run_retry_not_authorized" ||
-        classifyContinuationFailure(run).kind === "non_retryable"
+        ["non_retryable", "awaiting_reconnect"].includes(classifyContinuationFailure(run).kind)
       );
     },
 
