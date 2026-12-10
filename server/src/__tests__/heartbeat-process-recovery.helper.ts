@@ -27,7 +27,7 @@ import * as runEvents from "../services/heartbeat-run-events.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createHash, randomUUID } from "node:crypto";
-import { recordLegacyWorkspaceRestoreFailure, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
+import { LEGACY_DISPOSITION_SUPPRESSION_KEY, isSuppressedLegacyDispositionDispatch, recordLegacyWorkspaceRestoreFailure, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { issueService } from "../services/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { executionProjectionForRun } from "../services/execution-projection.js";
@@ -2264,14 +2264,15 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   it("retries a continuation whose controller lease is lost before dispatch instead of blocking the issue", async () => {
     const { agentId, runId, issueId } = await seedQueuedIssueRunFixture();
     const originalWatch = controllerLeases.watchLegacyControllerLease;
-    // Expire the claimed lease before workspace preparation renews it, so the
-    // real renewal is rejected and the watchdog stops setup before dispatch.
+    // Revoke the claimed lease before workspace preparation renews it (expired
+    // and its boot id replaced, as a reaper does), so the real renewal is
+    // rejected and the watchdog stops setup before dispatch.
     const watcher = vi.spyOn(controllerLeases, "watchLegacyControllerLease").mockImplementation((...args) => {
       const lease = originalWatch(...args);
       if (args[1].id !== runId) return lease;
       return { ...lease, async assertOwned(stage?: "dispatching") {
         if (stage === undefined) {
-          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000) })
+          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000), controllerBootId: randomUUID() })
             .where(eq(heartbeatRuns.id, runId));
         }
         return lease.assertOwned(stage);
@@ -2358,7 +2359,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       if (args[1].id !== runId) return lease;
       return { ...lease, async assertOwned(stage?: "dispatching") {
         if (stage === undefined) {
-          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000) })
+          await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 60_000), controllerBootId: randomUUID() })
             .where(eq(heartbeatRuns.id, runId));
         }
         return lease.assertOwned(stage);
@@ -15547,6 +15548,92 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
 
     const followupRuns = await selectRecoveryRunsByAgent(agentId);
     expect(followupRuns).toHaveLength(1);
+  });
+
+  it.each([false, true])("fences intentional disposition suppression before provider dispatch (stale controller: %s)", async staleController => {
+    const f = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "succeeded", livenessState: "blocked" });
+    let gated = false;
+    const heartbeat = heartbeatService(db, {
+      beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
+        if (stage !== "dispatch" || gated) return;
+        gated = true;
+        await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+          kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Wait for the existing technical response" } });
+        if (staleController) await db.update(heartbeatRuns).set({ controllerBootId: randomUUID() }).where(eq(heartbeatRuns.id, runId));
+      },
+    });
+    const repair = await heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", requestedByActorId: "recovery",
+      payload: { issueId: f.issueId },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, retryOfRunId: f.runId,
+        dispositionRepairSourceRunId: f.runId, source: "issue.legacy_disposition_repair",
+        legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } },
+    });
+    expect(repair).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    expect(gated).toBe(true);
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, repair!.id));
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(mockExecutePaperclipNativeSession).not.toHaveBeenCalled();
+    if (staleController) {
+      expect(isSuppressedLegacyDispositionDispatch(settled!)).toBe(false);
+      expect(settled?.runnerProfileJson?.[LEGACY_DISPOSITION_SUPPRESSION_KEY]).toBeUndefined();
+      return;
+    }
+    expect(settled).toMatchObject({ status: "cancelled", errorCode: "legacy_disposition_repair_suppressed" });
+    expect(isSuppressedLegacyDispositionDispatch(settled!)).toBe(true);
+    expect(settled?.executionStatusDeliveryId).toBeTruthy();
+    const accounting = { scheduledRetryAttempt: settled?.scheduledRetryAttempt,
+      continuationAttempt: settled?.continuationAttempt, context: settled?.contextSnapshot };
+    for (let pass = 0; pass < 2; pass++) await heartbeat.reconcileStrandedAssignedIssues();
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, f.companyId))).toEqual([]);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+    expect(runs).toHaveLength(2);
+    const same = runs.find(row => row.id === repair!.id)!;
+    expect({ scheduledRetryAttempt: same.scheduledRetryAttempt, continuationAttempt: same.continuationAttempt,
+      context: same.contextSnapshot }).toEqual(accounting);
+    expect(await heartbeat.scheduleBoundedRetry(repair!.id)).toMatchObject({ outcome: "not_scheduled", errorCode: "legacy_disposition_repair_suppressed" });
+  });
+
+  it("settles a native run with an inherited legacy episode without stamping legacy dispatch proof", async () => {
+    await withTempPaperclipHome(async () => {
+      const f = await seedStrandedIssueFixture({ status: "in_progress", runStatus: "succeeded", livenessState: "blocked" });
+      await db.update(agents).set({ adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-luna" },
+      }).where(eq(agents.id, f.agentId));
+      let gated = false;
+      const factory = vi.fn(() => { throw new Error("provider must not start"); });
+      const heartbeat = heartbeatService(db, {
+        nativeSessionBackendFactory: factory,
+        beforeChatControlRecoveryCheck: async ({ runId, stage }) => {
+          if (stage !== "dispatch" || gated) return;
+          gated = true;
+          expect((await heartbeat.getRun(runId))?.runtimeMode).toBe("native");
+          await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+            kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Wait for the existing technical response" } });
+        },
+      });
+      const repair = await heartbeat.wakeup(f.agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+        requestedByActorType: "system", requestedByActorId: "recovery",
+        payload: { issueId: f.issueId },
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, retryOfRunId: f.runId,
+          dispositionRepairSourceRunId: f.runId, source: "issue.legacy_disposition_repair",
+          legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } },
+      });
+      expect(repair).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      expect(gated).toBe(true);
+      const settled = await heartbeat.getRun(repair!.id);
+      expect(settled).toMatchObject({ runtimeMode: "native", status: "cancelled", errorCode: "legacy_disposition_repair_suppressed" });
+      expect(settled?.runnerProfileJson?.[LEGACY_DISPOSITION_SUPPRESSION_KEY]).toBeUndefined();
+      expect(isSuppressedLegacyDispositionDispatch(settled!)).toBe(false);
+      expect(settled?.executionStatusDeliveryId).toBeTruthy();
+      expect(factory).not.toHaveBeenCalled();
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+      expect(mockExecutePaperclipNativeSession).not.toHaveBeenCalled();
+    });
   });
 
   it("preserves a persisted issue monitor as the durable external-wait path", async () => {
